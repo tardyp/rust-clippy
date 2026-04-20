@@ -4,10 +4,16 @@
 // warn on rustc internal lints
 #![warn(rustc::internal)]
 
+mod reporting;
+
 // FIXME: switch to something more ergonomic here, once available.
 // (Currently there is no way to opt into sysroot crates without `extern crate`.)
+extern crate rustc_ast;
 extern crate rustc_driver;
+extern crate rustc_hir;
 extern crate rustc_interface;
+extern crate rustc_lint;
+extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
@@ -23,6 +29,7 @@ extern crate tikv_jemalloc_sys as _;
 use clippy_utils::sym;
 use declare_clippy_lint::LintListBuilder;
 use rustc_interface::interface;
+use rustc_middle::ty::TyCtxt;
 use rustc_session::config::ErrorOutputType;
 use rustc_session::{EarlyDiagCtxt, Session};
 use rustc_span::symbol::Symbol;
@@ -30,7 +37,7 @@ use rustc_span::symbol::Symbol;
 use std::env;
 use std::fs::read_to_string;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// If a command-line option matches `find_arg`, then apply the predicate `pred` on its value. If
@@ -53,6 +60,80 @@ fn arg_value<'a>(args: &'a [String], find_arg: &str, pred: impl Fn(&str) -> bool
 
 fn has_arg(args: &[String], find_arg: &str) -> bool {
     args.iter().any(|arg| find_arg == arg.split('=').next().unwrap())
+}
+
+fn strip_arg_value(args: &mut Vec<String>, find_arg: &str) -> Result<Option<String>, String> {
+    let mut value = None;
+    let mut index = 0;
+    while index < args.len() {
+        if let Some(arg) = args[index].strip_prefix(find_arg)
+            && let Some(arg) = arg.strip_prefix('=')
+        {
+            if value.is_some() {
+                return Err(format!("`{find_arg}` may only be passed once"));
+            }
+            if arg.is_empty() {
+                return Err(format!("`{find_arg}` requires a non-empty path"));
+            }
+            value = Some(arg.to_string());
+            args.remove(index);
+            continue;
+        }
+
+        if args[index] == find_arg {
+            if value.is_some() {
+                return Err(format!("`{find_arg}` may only be passed once"));
+            }
+            args.remove(index);
+            if index >= args.len() {
+                return Err(format!("`{find_arg}` requires a path argument"));
+            }
+            let arg = args.remove(index);
+            if arg.is_empty() {
+                return Err(format!("`{find_arg}` requires a non-empty path"));
+            }
+            value = Some(arg);
+            continue;
+        }
+
+        index += 1;
+    }
+
+    Ok(value)
+}
+
+#[derive(Default)]
+struct ParsedClippyArgs {
+    args: Vec<String>,
+    no_deps: bool,
+    report_path: Option<PathBuf>,
+}
+
+fn parse_clippy_args(args_env_var: Option<&str>) -> Result<ParsedClippyArgs, String> {
+    let mut args = args_env_var
+        .unwrap_or_default()
+        .split("__CLIPPY_HACKERY__")
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    let report_path = strip_arg_value(&mut args, reporting::REPORT_ARG)?.map(PathBuf::from);
+
+    let mut no_deps = false;
+    args.retain(|arg| {
+        if arg == "--no-deps" {
+            no_deps = true;
+            false
+        } else {
+            true
+        }
+    });
+
+    Ok(ParsedClippyArgs {
+        args,
+        no_deps,
+        report_path,
+    })
 }
 
 #[test]
@@ -78,6 +159,42 @@ fn test_has_arg() {
     assert!(has_arg(args, "-vV"));
 
     assert!(!has_arg(args, "--bar"));
+}
+
+#[test]
+fn test_strip_arg_value_with_equals() {
+    let mut args = vec![
+        "clippy-driver".into(),
+        "--clippy-report=report.md".into(),
+        "input.rs".into(),
+    ];
+    let value = strip_arg_value(&mut args, reporting::REPORT_ARG).unwrap();
+    assert_eq!(value.as_deref(), Some("report.md"));
+    assert_eq!(args, vec!["clippy-driver", "input.rs"]);
+}
+
+#[test]
+fn test_strip_arg_value_with_separate_value() {
+    let mut args = vec![
+        "clippy-driver".into(),
+        "--clippy-report".into(),
+        "report.md".into(),
+        "input.rs".into(),
+    ];
+    let value = strip_arg_value(&mut args, reporting::REPORT_ARG).unwrap();
+    assert_eq!(value.as_deref(), Some("report.md"));
+    assert_eq!(args, vec!["clippy-driver", "input.rs"]);
+}
+
+#[test]
+fn test_parse_clippy_args_extracts_report_and_no_deps() {
+    let parsed = parse_clippy_args(Some(
+        "--no-deps__CLIPPY_HACKERY__--clippy-report=report.md__CLIPPY_HACKERY__-Aclippy::pedantic",
+    ))
+    .unwrap();
+    assert!(parsed.no_deps);
+    assert_eq!(parsed.report_path, Some(PathBuf::from("report.md")));
+    assert_eq!(parsed.args, vec!["-Aclippy::pedantic"]);
 }
 
 fn track_clippy_args(sess: &Session, args_env_var: Option<&str>) {
@@ -130,6 +247,8 @@ impl rustc_driver::Callbacks for RustcCallbacks {
 
 struct ClippyCallbacks {
     clippy_args_var: Option<String>,
+    report: Option<reporting::ClippyReport>,
+    report_error: Option<String>,
 }
 
 impl rustc_driver::Callbacks for ClippyCallbacks {
@@ -178,6 +297,31 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
 
         // Disable flattening and inlining of format_args!(), so the HIR matches with the AST.
         config.opts.unstable_opts.flatten_format_args = false;
+    }
+
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &interface::Compiler,
+        krate: &mut rustc_ast::Crate,
+    ) -> rustc_driver::Compilation {
+        if let Some(report) = &mut self.report
+            && let Err(error) = report.collect_source_exceptions(&compiler.sess, krate)
+        {
+            self.report_error = Some(error.to_string());
+        }
+
+        rustc_driver::Compilation::Continue
+    }
+
+    fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> rustc_driver::Compilation {
+        if let Some(report) = &mut self.report
+            && self.report_error.is_none()
+            && let Err(error) = report.finish_analysis(tcx, clippy_lints::declared_lints::LINTS)
+        {
+            self.report_error = Some(error.to_string());
+        }
+
+        rustc_driver::Compilation::Continue
     }
 }
 
@@ -272,23 +416,42 @@ fn main() -> ExitCode {
             return display_help();
         }
 
+        let clippy_args_var = env::var("CLIPPY_ARGS").ok();
+        let direct_report_path = match strip_arg_value(&mut orig_args, reporting::REPORT_ARG) {
+            Ok(path) => path.map(PathBuf::from),
+            Err(error) => {
+                let _ = writeln!(&mut anstream::stderr().lock(), "error: {error}");
+                return ExitCode::FAILURE;
+            },
+        };
+        let parsed_clippy_args = match parse_clippy_args(clippy_args_var.as_deref()) {
+            Ok(args) => args,
+            Err(error) => {
+                let _ = writeln!(&mut anstream::stderr().lock(), "error: {error}");
+                return ExitCode::FAILURE;
+            },
+        };
+        let report_path = match (direct_report_path, parsed_clippy_args.report_path.as_ref()) {
+            (Some(_), Some(_)) => {
+                let _ = writeln!(
+                    &mut anstream::stderr().lock(),
+                    "error: `{}` may only be passed once",
+                    reporting::REPORT_ARG
+                );
+                return ExitCode::FAILURE;
+            },
+            (Some(path), None) => Some(path),
+            (None, Some(path)) => Some(path.clone()),
+            (None, None) => None,
+        };
+
         let mut args: Vec<String> = orig_args.clone();
         pass_sysroot_env_if_given(&mut args, sys_root_env);
 
-        let mut no_deps = false;
-        let clippy_args_var = env::var("CLIPPY_ARGS").ok();
-        let clippy_args = clippy_args_var
-            .as_deref()
-            .unwrap_or_default()
-            .split("__CLIPPY_HACKERY__")
-            .filter_map(|s| match s {
-                "" => None,
-                "--no-deps" => {
-                    no_deps = true;
-                    None
-                },
-                _ => Some(s.to_string()),
-            })
+        let clippy_args = parsed_clippy_args
+            .args
+            .iter()
+            .cloned()
             .chain(vec!["--cfg".into(), "clippy".into()])
             .collect::<Vec<String>>();
 
@@ -297,7 +460,7 @@ fn main() -> ExitCode {
             && arg_value(&orig_args, "--force-warn", |val| val.contains("clippy::")).is_none();
 
         // If `--no-deps` is enabled only lint the primary package
-        let relevant_package = !no_deps || env::var("CARGO_PRIMARY_PACKAGE").is_ok();
+        let relevant_package = !parsed_clippy_args.no_deps || env::var("CARGO_PRIMARY_PACKAGE").is_ok();
 
         // Do not run Clippy for Cargo's info queries so that invalid CLIPPY_ARGS are not cached
         // https://github.com/rust-lang/cargo/issues/14385
@@ -307,7 +470,35 @@ fn main() -> ExitCode {
         let clippy_enabled = !cap_lints_allow && relevant_package && !info_query;
         if clippy_enabled {
             args.extend(clippy_args);
-            rustc_driver::run_compiler(&args, &mut ClippyCallbacks { clippy_args_var });
+            let global_lint_levels = reporting::global_lint_levels_from_args(&orig_args, "rustc arguments")
+                .into_iter()
+                .chain(reporting::global_lint_levels_from_args(
+                    &parsed_clippy_args.args,
+                    "cargo clippy arguments",
+                ))
+                .collect();
+            let mut callbacks = ClippyCallbacks {
+                clippy_args_var,
+                report: report_path.map(|path| reporting::ClippyReport::new(path, global_lint_levels)),
+                report_error: None,
+            };
+            rustc_driver::run_compiler(&args, &mut callbacks);
+            if let Some(error) = callbacks.report_error {
+                let _ = writeln!(
+                    &mut anstream::stderr().lock(),
+                    "error: failed to build Clippy report: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
+            if let Some(report) = callbacks.report
+                && let Err(error) = report.write()
+            {
+                let _ = writeln!(
+                    &mut anstream::stderr().lock(),
+                    "error: failed to write Clippy report: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
         } else {
             rustc_driver::run_compiler(&args, &mut RustcCallbacks { clippy_args_var });
         }
@@ -328,6 +519,7 @@ Run <cyan>clippy-driver</> with the same arguments you use for <cyan>rustc</>
     <cyan,bold>-h</>, <cyan,bold>--help</>               Print this message
     <cyan,bold>-V</>, <cyan,bold>--version</>            Print version info and exit
     <cyan,bold>--rustc</>                  Pass all arguments to <cyan>rustc</>
+    <cyan,bold>--clippy-report</> <cyan><<PATH>></>  Write a Markdown report for this run to <cyan><<PATH>></>
 
 <green,bold>Allowing / Denying lints</>
 You can use tool lints to allow or deny lints from your code, e.g.:

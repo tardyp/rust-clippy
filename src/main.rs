@@ -175,6 +175,7 @@ To allow or deny a lint from the command line you can use <cyan,bold>cargo clipp
     <cyan,bold>-A</> / <cyan,bold>--allow</> <cyan>[LINT]</>      Set lint allowed
     <cyan,bold>-D</> / <cyan,bold>--deny</> <cyan>[LINT]</>       Set lint denied
     <cyan,bold>-F</> / <cyan,bold>--forbid</> <cyan>[LINT]</>     Set lint forbidden
+    <cyan,bold>--clippy-report</> <cyan><<PATH>></>  Write a Markdown report for the run to <cyan><<PATH>></>
 
 You can use tool lints to allow or deny lints from your code, e.g.:
 
